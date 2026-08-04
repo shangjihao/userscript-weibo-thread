@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weibo Thread
 // @namespace    https://github.com/jimall/weibo-thread
-// @version      0.3.0
+// @version      0.4.0
 // @description  Display author self-replies as Twitter-like threads on Weibo profile pages
 // @author       You
 // @match        https://weibo.com/u/*
@@ -15,13 +15,20 @@
 
   const STYLE_ID = 'weibo-thread-style';
   const PROCESSED_ATTR = 'data-thread-processed';
+  const REQUEST_TIMEOUT = 8000;
+  const MAX_RETRIES = 2;
+  const MAX_WEIBO_PAGES_PER_PASS = 2;
 
   // Cache: mid -> author replies (avoid duplicate API calls)
   const commentCache = new Map();
+  // Avoid retry loops caused by our own loading DOM mutations.
+  const commentRetryAfter = new Map();
   // Cache: all fetched weibos by mid
   const weiboCache = new Map();
   // Track which API pages we've fetched
   let fetchedPages = 0;
+  let lastFetchedArticleCount = 0;
+  let activeUid = null;
 
   function isDarkMode() {
     const bg = getComputedStyle(document.body).backgroundColor;
@@ -149,30 +156,74 @@
     return match ? match[1] : null;
   }
 
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  async function fetchJson(url) {
+    let lastError;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+      try {
+        const resp = await fetch(url, {
+          credentials: 'include',
+          signal: controller.signal
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return await resp.json();
+      } catch (error) {
+        lastError = error;
+        if (attempt < MAX_RETRIES) await delay(300 * (2 ** attempt));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw lastError;
+  }
+
   async function fetchWeibos(uid, page = 1) {
-    const resp = await fetch(
-      `/ajax/statuses/mymblog?uid=${uid}&page=${page}&feature=0`,
-      { credentials: 'include' }
+    const data = await fetchJson(
+      `/ajax/statuses/mymblog?uid=${encodeURIComponent(uid)}&page=${page}&feature=0`
     );
-    if (!resp.ok) return [];
-    const data = await resp.json();
     return data?.data?.list || [];
   }
 
   async function fetchComments(mid) {
     if (commentCache.has(mid)) return commentCache.get(mid);
-    const resp = await fetch(
-      `/ajax/statuses/buildComments?is_reload=1&id=${mid}&is_show_bulletin=2&is_mix=0&count=20&flow=1`,
-      { credentials: 'include' }
-    );
-    if (!resp.ok) {
-      commentCache.set(mid, []);
-      return [];
+    const comments = [];
+    let maxId = null;
+    let maxIdType = null;
+
+    // Return after the first page in the common case. Only look deeper when the
+    // first 20 comments contain no author reply (which previously looked broken).
+    for (let page = 0; page < 3; page++) {
+      const params = new URLSearchParams({
+        is_reload: '1',
+        id: mid,
+        is_show_bulletin: '2',
+        is_mix: '0',
+        count: '20',
+        flow: '1'
+      });
+      if (maxId !== null) params.set('max_id', maxId);
+      if (maxIdType !== null) params.set('max_id_type', maxIdType);
+
+      const data = await fetchJson(`/ajax/statuses/buildComments?${params}`);
+      comments.push(...(data?.data || []));
+      if (comments.some(isAuthorComment)) break;
+
+      const nextMaxId = data?.max_id;
+      if (nextMaxId === undefined || nextMaxId === null || Number(nextMaxId) === 0) break;
+      maxId = String(nextMaxId);
+      maxIdType = data?.max_id_type === undefined ? null : String(data.max_id_type);
     }
-    const data = await resp.json();
-    const comments = data?.data || [];
     commentCache.set(mid, comments);
     return comments;
+  }
+
+  function isAuthorComment(comment) {
+    return comment?.is_mblog_author === true ||
+      comment?.is_mblog_author === 1 ||
+      comment?.is_mblog_author === '1';
   }
 
   function formatTime(dateStr) {
@@ -184,11 +235,33 @@
     return `${month}-${day} ${hours}:${minutes}`;
   }
 
-  // Match DOM articles with API data by time title
+  function findTimeLink(article) {
+    const classMatched = article.querySelector('a[class*="_time_"][title]');
+    if (classMatched) return classMatched;
+    return Array.from(article.querySelectorAll('a[title][href]')).find(link =>
+      /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(link.getAttribute('title') || '')
+    ) || null;
+  }
+
+  function getFeedArticles() {
+    return Array.from(document.querySelectorAll('article')).filter(findTimeLink);
+  }
+
+  function getWeiboAliases(weibo) {
+    return [weibo.mid, weibo.idstr, weibo.id, weibo.mblogid]
+      .filter(value => value !== undefined && value !== null)
+      .map(String);
+  }
+
+  function getCachedWeibo(identifier) {
+    const key = String(identifier);
+    return weiboCache.get(key) ||
+      Array.from(weiboCache.values()).find(weibo => getWeiboAliases(weibo).includes(key));
+  }
+
+  // Prefer the status id in the link; fall back to the displayed minute.
   function tagUnprocessedArticles() {
-    const articles = document.querySelectorAll(
-      `article[class*="_wrap_m3n8j"]:not([data-mid])`
-    );
+    const articles = getFeedArticles().filter(article => !article.hasAttribute('data-mid'));
     if (!articles.length) return;
 
     // Build a lookup from time title -> weibo (only unmatched ones)
@@ -196,22 +269,37 @@
     document.querySelectorAll('article[data-mid]').forEach(el => {
       matchedMids.add(el.getAttribute('data-mid'));
     });
+    const usedMids = new Set(matchedMids);
 
-    const weiboByTime = new Map();
+    const weiboByAlias = new Map();
+    const weibosByTime = new Map();
     for (const [mid, w] of weiboCache) {
       if (matchedMids.has(mid)) continue;
+      for (const alias of getWeiboAliases(w)) weiboByAlias.set(alias, w);
       const d = new Date(w.created_at);
       const titleTime = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      weiboByTime.set(titleTime, w);
+      if (!weibosByTime.has(titleTime)) weibosByTime.set(titleTime, []);
+      weibosByTime.get(titleTime).push(w);
     }
 
     for (const article of articles) {
-      const timeLink = article.querySelector('a[class*="_time_1tpft"], a[class*="_time_1t79r"]');
+      const timeLink = findTimeLink(article);
       if (!timeLink) continue;
+      const pathParts = new URL(timeLink.href, location.href).pathname.split('/').filter(Boolean);
+      const statusId = pathParts.at(-1);
       const title = timeLink.getAttribute('title');
-      if (title && weiboByTime.has(title)) {
-        article.setAttribute('data-mid', weiboByTime.get(title).mid);
-        weiboByTime.delete(title);
+      const timeMatches = title ? weibosByTime.get(title) : null;
+      let weibo = weiboByAlias.get(statusId);
+      while (!weibo && timeMatches?.length) {
+        const candidate = timeMatches.shift();
+        const candidateMid = String(candidate.mid ?? candidate.idstr ?? candidate.id);
+        if (!usedMids.has(candidateMid)) weibo = candidate;
+      }
+      if (weibo) {
+        const mid = String(weibo.mid ?? weibo.idstr ?? weibo.id);
+        article.setAttribute('data-mid', mid);
+        usedMids.add(mid);
+        for (const alias of getWeiboAliases(weibo)) weiboByAlias.delete(alias);
       }
     }
   }
@@ -278,78 +366,104 @@
 
   async function processArticle(article) {
     if (article.getAttribute(PROCESSED_ATTR)) return;
-    article.setAttribute(PROCESSED_ATTR, 'true');
 
-    const mid = article.getAttribute('data-mid');
-    if (!mid) return;
+    const articleId = article.getAttribute('data-mid');
+    if (!articleId) return;
 
-    const weibo = weiboCache.get(mid);
-    if (!weibo || weibo.comments_count === 0) return;
-
-    const loadingEl = showLoading(article);
-
-    const comments = await fetchComments(mid);
-    const authorReplies = comments.filter(c => c.is_mblog_author === true);
-
-    loadingEl.remove();
-    if (authorReplies.length === 0) return;
-
-    authorReplies.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-
-    const authorAvatar = weibo.user.avatar_large || weibo.user.profile_image_url || '';
-
-    const nickEl = article.querySelector('[class*="_nick_ygi5b"]');
-    if (nickEl && !nickEl.querySelector('.wt-thread-badge')) {
-      const badge = document.createElement('span');
-      badge.className = 'wt-thread-badge';
-      badge.textContent = `Thread +${authorReplies.length}`;
-      nickEl.appendChild(badge);
+    const weibo = getCachedWeibo(articleId);
+    if (!weibo) return;
+    if (Number(weibo.comments_count) === 0) {
+      article.setAttribute(PROCESSED_ATTR, 'true');
+      return;
     }
+    const mid = String(weibo.mid ?? weibo.idstr ?? weibo.id);
+    if ((commentRetryAfter.get(mid) || 0) > Date.now()) return;
 
-    const repliesEl = buildThreadReplies(authorReplies, authorAvatar);
-    const feedContent = article.querySelector('.wbpro-feed-content');
-    if (feedContent) {
-      feedContent.after(repliesEl);
-    } else {
-      article.appendChild(repliesEl);
+    article.setAttribute(PROCESSED_ATTR, 'loading');
+    const loadingEl = showLoading(article);
+    try {
+      const comments = await fetchComments(mid);
+      commentRetryAfter.delete(mid);
+      const authorReplies = comments.filter(isAuthorComment);
+      article.setAttribute(PROCESSED_ATTR, 'true');
+      if (authorReplies.length === 0) return;
+
+      authorReplies.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+
+      const authorAvatar = weibo.user?.avatar_large || weibo.user?.profile_image_url || '';
+      const nickEl = article.querySelector('[class*="_nick_"]');
+      if (nickEl && !nickEl.querySelector('.wt-thread-badge')) {
+        const badge = document.createElement('span');
+        badge.className = 'wt-thread-badge';
+        badge.textContent = `Thread +${authorReplies.length}`;
+        nickEl.appendChild(badge);
+      }
+
+      article.querySelector('.wt-thread-replies')?.remove();
+      const repliesEl = buildThreadReplies(authorReplies, authorAvatar);
+      const feedContent = article.querySelector('.wbpro-feed-content');
+      if (feedContent) {
+        feedContent.after(repliesEl);
+      } else {
+        article.appendChild(repliesEl);
+      }
+    } catch (error) {
+      // A transient timeout must not permanently mark the article as processed.
+      article.removeAttribute(PROCESSED_ATTR);
+      commentRetryAfter.set(mid, Date.now() + 30000);
+      console.warn('[Weibo Thread] Failed to load comments', mid, error);
+    } finally {
+      loadingEl.remove();
     }
   }
 
   // Ensure we have enough API pages fetched to cover visible articles
   async function ensureWeibosFetched(uid) {
-    const untagged = document.querySelectorAll(
-      `article[class*="_wrap_m3n8j"]:not([data-mid])`
-    );
-    if (untagged.length === 0) return;
+    const articles = getFeedArticles();
+    const untagged = articles.filter(article => !article.hasAttribute('data-mid'));
+    if (untagged.length === 0 && weiboCache.size > 0) return;
+    if (fetchedPages > 0 && articles.length <= lastFetchedArticleCount) return;
 
-    // Fetch more pages if there are untagged articles
-    let newData = true;
-    while (newData && fetchedPages < 20) {
-      fetchedPages++;
-      const weibos = await fetchWeibos(uid, fetchedPages);
+    // A permanently unmatched item (for example an ad) must not block comments
+    // behind 20 serial profile requests. Fetch only enough data for this render.
+    let pagesThisPass = 0;
+    while (pagesThisPass < MAX_WEIBO_PAGES_PER_PASS) {
+      const nextPage = fetchedPages + 1;
+      const weibos = await fetchWeibos(uid, nextPage);
       if (!weibos.length) break;
 
-      newData = false;
+      fetchedPages = nextPage;
+      pagesThisPass++;
       for (const w of weibos) {
-        if (!weiboCache.has(w.mid)) {
-          weiboCache.set(w.mid, w);
-          newData = true;
-        }
+        const mid = String(w.mid ?? w.idstr ?? w.id);
+        weiboCache.set(mid, w);
       }
 
       tagUnprocessedArticles();
-
-      // Check if all articles are now tagged
-      const stillUntagged = document.querySelectorAll(
-        `article[class*="_wrap_m3n8j"]:not([data-mid])`
-      );
-      if (stillUntagged.length === 0) break;
+      const stillUntagged = getFeedArticles().some(article => !article.hasAttribute('data-mid'));
+      if (!stillUntagged || weiboCache.size >= articles.length) break;
     }
+    lastFetchedArticleCount = articles.length;
   }
 
   async function processNewArticles() {
     const uid = getUidFromURL();
     if (!uid) return;
+    if (uid !== activeUid) {
+      const isProfileNavigation = activeUid !== null;
+      activeUid = uid;
+      fetchedPages = 0;
+      lastFetchedArticleCount = 0;
+      weiboCache.clear();
+      if (isProfileNavigation) {
+        document.querySelectorAll(`article[${PROCESSED_ATTR}]`).forEach(article => {
+          article.removeAttribute('data-mid');
+          article.removeAttribute(PROCESSED_ATTR);
+          article.querySelector('.wt-thread-replies')?.remove();
+          article.querySelector('.wt-thread-badge')?.remove();
+        });
+      }
+    }
 
     // Fetch more API data if needed
     await ensureWeibosFetched(uid);
@@ -364,23 +478,29 @@
     if (!articles.length) return;
 
     // Process in batches
-    const BATCH_SIZE = 3;
+    const BATCH_SIZE = 5;
     const list = Array.from(articles);
     for (let i = 0; i < list.length; i += BATCH_SIZE) {
       const batch = list.slice(i, i + BATCH_SIZE);
-      await Promise.all(batch.map(a => processArticle(a)));
-      if (i + BATCH_SIZE < list.length) {
-        await new Promise(r => setTimeout(r, 500));
-      }
+      await Promise.allSettled(batch.map(a => processArticle(a)));
     }
   }
 
   let processing = false;
+  let processQueued = false;
   async function scheduleProcess() {
-    if (processing) return;
+    if (processing) {
+      processQueued = true;
+      return;
+    }
     processing = true;
     try {
-      await processNewArticles();
+      do {
+        processQueued = false;
+        await processNewArticles();
+      } while (processQueued);
+    } catch (error) {
+      console.warn('[Weibo Thread] Processing failed', error);
     } finally {
       processing = false;
     }
@@ -400,22 +520,24 @@
   function waitForFeed() {
     injectStyles();
 
-    const observer = new MutationObserver((mutations, obs) => {
-      const articles = document.querySelectorAll('article[class*="_wrap_m3n8j"]');
-      if (articles.length >= 1) {
-        obs.disconnect();
-        setTimeout(scheduleProcess, 1000);
+    let started = false;
+    const startProcessing = () => {
+      if (started || getFeedArticles().length === 0) return;
+      started = true;
+      observer.disconnect();
+      setTimeout(scheduleProcess, 100);
 
-        // Watch for new articles from infinite scroll
-        let scrollTimer = null;
-        const scrollObserver = new MutationObserver(() => {
-          clearTimeout(scrollTimer);
-          scrollTimer = setTimeout(scheduleProcess, 1500);
-        });
-        scrollObserver.observe(document.body, { childList: true, subtree: true });
-      }
-    });
+      // Watch for new articles from infinite scroll and SPA navigation.
+      let scrollTimer = null;
+      const scrollObserver = new MutationObserver(() => {
+        clearTimeout(scrollTimer);
+        scrollTimer = setTimeout(scheduleProcess, 300);
+      });
+      scrollObserver.observe(document.body, { childList: true, subtree: true });
+    };
+    const observer = new MutationObserver(startProcessing);
     observer.observe(document.body, { childList: true, subtree: true });
+    startProcessing();
 
     watchThemeChange();
   }
